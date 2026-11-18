@@ -8,7 +8,10 @@ framework). Build notes are in the root `CLAUDE.md`.
   same Einfeldt wave speeds and conventions, shared helper `ComputeEulerWaves`).
 - `limiter.{hpp,cpp}`: limiters for the DG solution. `PositivityLimiter` (Zhang–Shu) and
   `BarthJespersenLimiter` (slope limiter on face-neighbor means).
-- `CMakeLists.txt`: library target `mfemplus::compressible_flow` (`flux.cpp`, `limiter.cpp`).
+- `shock_sensor.{hpp,cpp}`: `PerssonPeraireSensor`, modal-decay shock sensor producing a per-element viscosity.
+- `artificial_viscosity.{hpp,cpp}`: `ArtificialViscosityIntegrator`, SIPG diffusive flux ε∇u on the conserved variables.
+- `CMakeLists.txt`: library target `mfemplus::compressible_flow` (`flux.cpp`, `limiter.cpp`, `shock_sensor.cpp`,
+  `artificial_viscosity.cpp`).
 - `reference_files/`: read-only third-party references, do not edit and do not build.
   - `hyperbolic.{hpp,cpp}`: MFEM's own hyperbolic module (`FluxFunction`, `NumericalFlux`, `RusanovFlux`, `EulerFlux`,
     `HyperbolicFormIntegrator`).
@@ -49,6 +52,19 @@ framework). Build notes are in the root `CLAUDE.md`.
   local and shared (MPI) face-neighbor lists are built once in the constructor (static, conforming mesh), and
   `Apply` communicates the neighbor means through `ExchangeFaceNbrData`. Returns the number of limited elements.
   Does not enforce positivity, so apply `PositivityLimiter` afterwards.
+- `PerssonPeraireSensor(fes, gamma, Variable, s0, kappa, eps0 = 1, small_dens, int_order_offset = 1)` with
+  `int Update(const ParGridFunction &u)` (collective). Per element s = log10(‖f - Π_{p-1}f‖²/‖f‖²) for f = density or
+  pressure, by quadrature and local L2 projection onto order p-1 (no modal basis needed). ε = a(s) ε0 (h/p) λ with the
+  sine ramp a over s0 ± κ, h = `Mesh::GetElementSize(e, 0)`, λ = max(|u| + c) at the quadrature points. Outputs
+  `GetSmoothness()` and `GetViscosity()` (order 0 L2 `ParGridFunction`s; the viscosity has face-neighbor data).
+- `ArtificialViscosityIntegrator(eps, num_equations, penalty = 1, int_order_offset = 1, sign = 1)`: add with
+  `AddDomainIntegrator` and `AddInteriorFaceIntegrator` to the same `ParNonlinearForm` as `HyperbolicFormIntegrator`.
+  Same sign convention as `HyperbolicFormIntegrator` (form = right-hand side of M du/dt). SIPG, boundary faces give
+  zero (Neumann). Only element/face vectors, explicit time stepping, extra dt ~ h²/ε limit. Shared faces read the
+  neighbor ε through `FaceNbrData()` (`Elem2No` ≥ NE means face neighbor).
+- Status: `PerssonPeraireSensor` and `ArtificialViscosityIntegrator` were checked once on a serial 16x16 Q2 mesh (smooth
+  density not flagged, a jump flagged only its column, constant state gives zero residual, per-component sums vanish,
+  u·R ≤ 0); not run in a time loop, not run with MPI > 1 or on simplices/3D.
 - Status: `HLLCFlux`, `HLLFlux`, `PositivityLimiter` and `BarthJespersenLimiter` have never been run. `flux.cpp` and
   `limiter.cpp` pass `mpicxx -fsyntax-only -Wall -Wextra` (they need `-I/opt/homebrew/opt/adios2/include` besides the
   MFEM, hypre and metis includes).

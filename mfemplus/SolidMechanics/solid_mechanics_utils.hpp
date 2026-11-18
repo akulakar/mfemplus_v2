@@ -216,6 +216,65 @@ namespace mfemplus
             }
         }
 
+        /// Tensor indices (i, j) of Voigt component I, for the ordering (xx, yy, xy) in 2D and (xx, yy, zz, yz, xz, xy) in 3D.
+        inline void VoigtToTensorIndices(int dim, int I, int &i, int &j)
+        {
+            if (I < dim) // normal components
+            {
+                i = j = I;
+            }
+            else if (dim == 2) // xy
+            {
+                i = 0;
+                j = 1;
+            }
+            else // 3D shear: yz, xz, xy
+            {
+                static const int shear_i[3] = {1, 0, 0}, shear_j[3] = {2, 2, 1};
+                i = shear_i[I - 3];
+                j = shear_j[I - 3];
+            }
+        }
+
+        /// True if Voigt component I is a normal (not a shear) component.
+        inline bool IsVoigtNormal(int dim, int I) { return I < dim; }
+
+        /// Index of the 2D / 3D Voigt component I of dimension `dim` in the 3D Voigt ordering: identity in 3D, (xx, yy, xy) -> (0, 1, 5) in 2D.
+        inline int Voigt3DIndex(int dim, int I) { return (dim == 2 && I == 2) ? 5 : I; }
+
+        /// Symmetric strain tensor T (dim x dim) from the Voigt strain v (engineering shear: off-diagonals are v/2).
+        inline void VoigtStrainToTensor(int dim, const mfem::Vector &v, mfem::DenseMatrix &T)
+        {
+            T = 0.0;
+            for (int I = 0; I < NumStrainComponents(dim); I++)
+            {
+                int i, j;
+                VoigtToTensorIndices(dim, I, i, j);
+                T(i, j) = T(j, i) = IsVoigtNormal(dim, I) ? v(I) : 0.5 * v(I);
+            }
+        }
+
+        /// Voigt vector of a symmetric tensor T (dim x dim); shear components are multiplied by `shear_factor`:
+        /// 1 for a stress, 2 for a strain (engineering shear).
+        inline void TensorToVoigt(int dim, const mfem::DenseMatrix &T, mfem::real_t shear_factor, mfem::Vector &v)
+        {
+            for (int I = 0; I < NumStrainComponents(dim); I++)
+            {
+                int i, j;
+                VoigtToTensorIndices(dim, I, i, j);
+                v(I) = IsVoigtNormal(dim, I) ? T(i, j) : shear_factor * T(i, j);
+            }
+        }
+
+        /// Tensor D (dim x dim) of the unit Voigt strain J: 1 on a normal component, 1/2 on both off-diagonals of a shear one.
+        inline void VoigtUnitStrainTensor(int dim, int J, mfem::DenseMatrix &D)
+        {
+            D = 0.0;
+            int i, j;
+            VoigtToTensorIndices(dim, J, i, j);
+            D(i, j) = D(j, i) = IsVoigtNormal(dim, J) ? 1.0 : 0.5;
+        }
+
         /// Factor applied to a 3D volumetric load in the plane stress approximation.
         inline mfem::real_t PlaneStressVolumetricFactor(mfem::real_t NU) { return 2.0 - 1.0 / (1.0 - NU); }
 

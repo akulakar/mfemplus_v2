@@ -83,6 +83,188 @@ namespace mfemplus
     {
     }
 
+    // -------------------------------------------------------------------------------------------------------------------------
+    // Spectral tension/compression split elasticity integrator. Strain, stress and tangent come from
+    // detail::SplitStressTangent (3D lambda and mu, also in 2D; the approximate plane stress option uses the effective 2D
+    // lambda through detail::SpectralSplitLame and the plane strain branch).
+    // -------------------------------------------------------------------------------------------------------------------------
+
+    SpectralSplitDamagedElasticityIntegrator::SpectralSplitDamagedElasticityIntegrator(
+        Coefficient &e, Coefficient &nu, real_t k_eps, GridFunction &damage_gridfunc, FiniteElementSpace *damage_fespace,
+        int plane_approximation, Coefficient *damage_flag_coeff, PlaneStressSplit plane_stress_split)
+        : young_mod(&e), poisson_ratio(&nu), damage_flag(damage_flag_coeff), k_epsilon(k_eps), damage_gf(&damage_gridfunc),
+          damage_fes(damage_fespace), planeApprox(plane_approximation),
+          exact_plane_stress(plane_approximation == 1 && plane_stress_split == PlaneStressSplit::Exact),
+          split(std::make_unique<detail::SpectralSplitWorkspace>())
+    {
+        if (exact_plane_stress && k_epsilon <= 0.0)
+            mfem_error("SpectralSplitDamagedElasticityIntegrator: exact plane stress needs k_epsilon > 0.");
+    }
+
+    SpectralSplitDamagedElasticityIntegrator::~SpectralSplitDamagedElasticityIntegrator() = default;
+
+    void SpectralSplitDamagedElasticityIntegrator::PrepareElement(const FiniteElement &el, ElementTransformation &Tr)
+    {
+        const int dof = el.GetDof();
+        const int dim = el.GetDim();
+        const int str_comp = detail::NumStrainComponents(dim);
+
+        dshape.SetSize(dof, dim);
+        gshape.SetSize(dof, dim);
+        shape.SetSize(dof);
+        strain.SetSize(str_comp);
+        stress.SetSize(str_comp);
+        detail::GatherElementValues(*damage_gf, *damage_fes, Tr.ElementNo, eldofs, eldofdamage);
+    }
+
+    real_t SpectralSplitDamagedElasticityIntegrator::PointDegradation(ElementTransformation &Tr, const IntegrationPoint &ip) const
+    {
+        if (damage_flag != nullptr && damage_flag->Eval(Tr, ip) == 0.0)
+        {
+            return 1.0;
+        }
+        return detail::Degradation(InnerProduct(shape, eldofdamage), k_epsilon);
+    }
+
+    real_t SpectralSplitDamagedElasticityIntegrator::GetElementEnergy(const FiniteElement &el, ElementTransformation &Tr, const Vector &elfun)
+    {
+        const int dim = el.GetDim();
+        PrepareElement(el, Tr);
+        C.SetSize(detail::NumStrainComponents(dim)); // Unused: no tangent is requested.
+
+        const IntegrationRule &ir = detail::IntRuleOrDefault(GetIntegrationRule(el, Tr), el, Tr);
+
+        real_t lambda(0.0), mu(0.0), psi_plus(0.0), psi_minus(0.0);
+        real_t energy = 0.0;
+        for (int i = 0; i < ir.GetNPoints(); i++)
+        {
+            const IntegrationPoint &ip = ir.IntPoint(i);
+
+            el.CalcDShape(ip, dshape);
+            Tr.SetIntPoint(&ip);
+            el.CalcPhysShape(Tr, shape);
+            Mult(dshape, Tr.InverseJacobian(), gshape);
+
+            if (i == 0)
+            {
+                detail::SpectralSplitLame(young_mod->Eval(Tr, ip), poisson_ratio->Eval(Tr, ip), dim, planeApprox, exact_plane_stress, lambda, mu);
+            }
+            const real_t g = PointDegradation(Tr, ip);
+
+            detail::VoigtStrain(gshape, dim, elfun, strain);
+            ShiftStrain(Tr, ip, strain);
+            detail::SplitStressTangent(*split, dim, exact_plane_stress ? 1 : 0, strain, lambda, mu, g, false, stress, C, psi_plus, psi_minus);
+
+            energy +=ip.weight * Tr.Weight() * (g * psi_plus + psi_minus);
+        }
+        return energy;
+    }
+
+    void SpectralSplitDamagedElasticityIntegrator::AssembleElementVector(const FiniteElement &el, ElementTransformation &Tr, const Vector &elfun, Vector &elvect)
+    {
+        const int dof = el.GetDof();
+        const int dim = el.GetDim();
+        const int str_comp = detail::NumStrainComponents(dim);
+        PrepareElement(el, Tr);
+        C.SetSize(str_comp); // Unused: no tangent is requested.
+        B.SetSize(str_comp, dof * dim);
+        B = 0.0;
+        elvect.SetSize(dof * dim);
+        elvect = 0.0;
+
+        const IntegrationRule &ir = detail::IntRuleOrDefault(GetIntegrationRule(el, Tr), el, Tr);
+
+        real_t lambda(0.0), mu(0.0), psi_plus(0.0), psi_minus(0.0);
+        for (int i = 0; i < ir.GetNPoints(); i++)
+        {
+            const IntegrationPoint &ip = ir.IntPoint(i);
+
+            el.CalcDShape(ip, dshape);
+            Tr.SetIntPoint(&ip);
+            el.CalcPhysShape(Tr, shape);
+            Mult(dshape, Tr.InverseJacobian(), gshape);
+
+            if (i == 0)
+            {
+                detail::SpectralSplitLame(young_mod->Eval(Tr, ip), poisson_ratio->Eval(Tr, ip), dim, planeApprox, exact_plane_stress, lambda, mu);
+            }
+            const real_t g = PointDegradation(Tr, ip);
+
+            detail::VoigtStrain(gshape, dim, elfun, strain);
+            ShiftStrain(Tr, ip, strain);
+            detail::SplitStressTangent(*split, dim, exact_plane_stress ? 1 : 0, strain, lambda, mu, g, false, stress, C, psi_plus, psi_minus);
+
+            detail::FillStrainDisplacement(gshape, dim, B);
+            B.AddMultTranspose(stress, elvect, ip.weight * Tr.Weight());
+        }
+    }
+
+    void SpectralSplitDamagedElasticityIntegrator::AssembleElementGrad(const FiniteElement &el, ElementTransformation &Tr, const Vector &elfun, DenseMatrix &elmat)
+    {
+        const int dof = el.GetDof();
+        const int dim = el.GetDim();
+        const int str_comp = detail::NumStrainComponents(dim);
+        PrepareElement(el, Tr);
+        C.SetSize(str_comp);
+        B.SetSize(str_comp, dof * dim);
+        CB.SetSize(str_comp, dof * dim);
+        elmat_input.SetSize(dof * dim);
+        B = 0.0;
+        elmat.SetSize(dof * dim);
+        elmat = 0.0;
+
+        const IntegrationRule &ir = detail::IntRuleOrDefault(GetIntegrationRule(el, Tr), el, Tr);
+
+        real_t lambda(0.0), mu(0.0), psi_plus(0.0), psi_minus(0.0);
+        for (int i = 0; i < ir.GetNPoints(); i++)
+        {
+            const IntegrationPoint &ip = ir.IntPoint(i);
+
+            el.CalcDShape(ip, dshape);
+            Tr.SetIntPoint(&ip);
+            el.CalcPhysShape(Tr, shape);
+            Mult(dshape, Tr.InverseJacobian(), gshape);
+
+            if (i == 0)
+            {
+                detail::SpectralSplitLame(young_mod->Eval(Tr, ip), poisson_ratio->Eval(Tr, ip), dim, planeApprox, exact_plane_stress, lambda, mu);
+            }
+            const real_t g = PointDegradation(Tr, ip);
+
+            detail::VoigtStrain(gshape, dim, elfun, strain);
+            ShiftStrain(Tr, ip, strain);
+            detail::SplitStressTangent(*split, dim, exact_plane_stress ? 1 : 0, strain, lambda, mu, g, true, stress, C, psi_plus, psi_minus);
+
+            detail::FillStrainDisplacement(gshape, dim, B);
+            Mult(C, B, CB);
+            MultAtB(B, CB, elmat_input);
+            elmat.Add(ip.weight * Tr.Weight(), elmat_input);
+        }
+    }
+
+    SpectralSplitDamagedPressureElasticityIntegrator::SpectralSplitDamagedPressureElasticityIntegrator(
+        Coefficient &e, Coefficient &nu, Coefficient &pressure_coeff, real_t k_eps, GridFunction &damage_gridfunc,
+        FiniteElementSpace *damage_fespace, int plane_approximation, Coefficient *damage_flag_coeff, PlaneStressSplit plane_stress_split)
+        : SpectralSplitDamagedElasticityIntegrator(e, nu, k_eps, damage_gridfunc, damage_fespace, plane_approximation, damage_flag_coeff, plane_stress_split),
+          pressure(&pressure_coeff)
+    {
+    }
+
+    // eps* = eps - a I on the normal components, a = p (1 - 2 nu)/E.
+    void SpectralSplitDamagedPressureElasticityIntegrator::ShiftStrain(ElementTransformation &Tr, const IntegrationPoint &ip, Vector &voigt_strain) const
+    {
+        const int dim = (voigt_strain.Size() == 6) ? 3 : (voigt_strain.Size() == 3 ? 2 : 1);
+        if (dim == 2 && planeApprox == 0)
+            mfem_error("SpectralSplitDamagedPressureElasticityIntegrator: pressure is not implemented for plane strain.");
+        const real_t E = young_mod->Eval(Tr, ip);
+        const real_t NU = poisson_ratio->Eval(Tr, ip);
+        const real_t a = pressure->Eval(Tr, ip) * (1.0 - 2.0 * NU) / E;
+        for (int i = 0; i < dim; i++)
+        {
+            voigt_strain(i) -= a;
+        }
+    }
+
     //------------------------------------------------------------------------------------------------------------
     //------------------------------------------------------------------------------------------------------------
     // Regularized variational fracture nonlinear form integrators end here.

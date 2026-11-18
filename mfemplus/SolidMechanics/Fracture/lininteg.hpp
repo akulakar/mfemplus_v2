@@ -153,6 +153,9 @@ namespace mfemplus
         /// The rule of its QuadratureSpace is used for the integration. `twice_energy` must outlive the integrator.
         explicit IsotropicStrainEnergyDamageLFIntegrator(const mfem::QuadratureFunction &twice_energy) : energy_source(twice_energy) {}
 
+        /// Uses a custom evaluator (e.g. IsotropicTensileStrainEnergyEvaluator for the spectral split) to compute 2W on the fly.
+        explicit IsotropicStrainEnergyDamageLFIntegrator(std::unique_ptr<StrainEnergyEvaluator> evaluator) : energy_source(std::move(evaluator)) {}
+
         /** Given a particular Finite Element and a transformation (Tr)
             computes the element right hand side element vector, elvect. **/
         void AssembleRHSElementVect(const mfem::FiniteElement &el, mfem::ElementTransformation &Tr, mfem::Vector &elvect) override;

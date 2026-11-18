@@ -19,6 +19,24 @@
 
 namespace mfemplus
 {
+    namespace detail
+    {
+        struct SpectralSplitWorkspace; // Scratch of the spectral split (fracture_utils.hpp, internal).
+    }
+
+    /** How the spectral tension/compression split treats 2D plane stress (`plane_approximation` 1); ignored otherwise.
+       Exact: eps_zz is solved at every point from sigma_zz = g sigma+_zz + sigma-_zz = 0 (3D Lame parameters, Schur
+       complemented tangent). It needs k_epsilon > 0, and the tensile energy then depends on the damage.
+       Approximate: the effective 2D lambda E nu/(1 - nu^2) is used and the split acts on the in-plane strain only (eps_zz
+       is not part of it), as for the other plane stress integrators. Cheaper, needs no k_epsilon > 0 and the tensile energy is
+       independent of the damage, but sigma_zz = 0 holds exactly only for the undegraded material.
+    **/
+    enum class PlaneStressSplit
+    {
+        Exact,
+        Approximate
+    };
+
     /** Base class of the isotropic strain energy evaluators. Computes twice the strain energy density, 2W, of the
        displacement `disp_gf` at the quadrature points of an element. E and nu are evaluated at the first integration
        point of each element (constant per element). In 2D, `plane_approximation` selects plane strain (0) or plane
@@ -101,6 +119,57 @@ namespace mfemplus
             : StrainEnergyEvaluator(e, nu, disp_gridfunc, disp_fespace, plane_approximation), volumetric_strain_coeff(&vol_strain_coeff), gershgorin_check(use_gershgorin_check) {}
 
         void ElementEnergy(const mfem::FiniteElement &el, mfem::ElementTransformation &Tr, const mfem::IntegrationRule &ir, mfem::Vector &energy) override;
+    };
+
+    /** 2 psi+ = the tensile part of 2W for the spectral tension/compression split (see
+       SpectralSplitDamagedElasticityIntegrator), which drives the damage equation: with u frozen it replaces 2W in the
+       isotropic damage matrix and right hand side integrators.
+       In 3D, in 2D plane strain and in 2D plane stress with PlaneStressSplit::Approximate, psi+ depends on the displacement
+       only (the damage arguments are not used). In 2D plane stress with PlaneStressSplit::Exact (default) eps_zz is solved
+       from sigma_zz = 0 and depends on the degradation g, so the damage grid function, its space, k_epsilon (> 0) and the
+       optional damage flag must be given, and the energy must be re-evaluated after every damage update as well as after
+       every displacement update. The damage must use the scalar basis of the displacement element.
+    **/
+    class IsotropicTensileStrainEnergyEvaluator : public StrainEnergyEvaluator
+    {
+    protected:
+        mfem::GridFunction *damage_gf;
+        mfem::FiniteElementSpace *damage_fes;
+        mfem::real_t k_epsilon;
+        mfem::Coefficient *damage_flag;
+        bool exact_plane_stress; // 2D plane stress with PlaneStressSplit::Exact
+        mfem::Array<int> damage_dofs;
+        mfem::Vector damage_values, damage_shape, stress_scratch;
+        mfem::DenseMatrix tangent_scratch;
+        std::unique_ptr<detail::SpectralSplitWorkspace> split; // Allocated once, reused at every quadrature point.
+
+        /// Hook applied to the Voigt strain at each point before the split. No-op here; overridden by
+        /// IsotropicTensilePressureStrainEnergyEvaluator.
+        virtual void ShiftStrain(mfem::ElementTransformation &Tr, const mfem::IntegrationPoint &ip, mfem::Vector &voigt_strain) const {}
+
+    public:
+        IsotropicTensileStrainEnergyEvaluator(mfem::Coefficient &e, mfem::Coefficient &nu, mfem::GridFunction &disp_gridfunc, mfem::FiniteElementSpace *disp_fespace, int plane_approximation = 0,
+                                              mfem::GridFunction *damage_gridfunc = nullptr, mfem::FiniteElementSpace *damage_fespace = nullptr, mfem::real_t k_eps = 0.0, mfem::Coefficient *damage_flag_coeff = nullptr,
+                                              PlaneStressSplit plane_stress_split = PlaneStressSplit::Exact);
+        ~IsotropicTensileStrainEnergyEvaluator() override;
+
+        void ElementEnergy(const mfem::FiniteElement &el, mfem::ElementTransformation &Tr, const mfem::IntegrationRule &ir, mfem::Vector &energy) override;
+    };
+
+    /** 2 psi+(eps*) with eps* = eps - a I, a = p (1 - 2 nu)/E, the damage drive matching
+       SpectralSplitDamagedPressureElasticityIntegrator (same pressure -> eigenstrain conversion; 3D and 2D plane stress only).
+       Damage arguments are as in IsotropicTensileStrainEnergyEvaluator.
+    **/
+    class IsotropicTensilePressureStrainEnergyEvaluator : public IsotropicTensileStrainEnergyEvaluator
+    {
+    protected:
+        mfem::Coefficient *pressure;
+        void ShiftStrain(mfem::ElementTransformation &Tr, const mfem::IntegrationPoint &ip, mfem::Vector &voigt_strain) const override;
+
+    public:
+        IsotropicTensilePressureStrainEnergyEvaluator(mfem::Coefficient &e, mfem::Coefficient &nu, mfem::Coefficient &pressure_coeff, mfem::GridFunction &disp_gridfunc, mfem::FiniteElementSpace *disp_fespace, int plane_approximation = 1,
+                                                      mfem::GridFunction *damage_gridfunc = nullptr, mfem::FiniteElementSpace *damage_fespace = nullptr, mfem::real_t k_eps = 0.0, mfem::Coefficient *damage_flag_coeff = nullptr,
+                                                      PlaneStressSplit plane_stress_split = PlaneStressSplit::Exact);
     };
 
     /** Where a damage integrator takes 2W from: either an evaluator that computes it on the fly with the integrator's
