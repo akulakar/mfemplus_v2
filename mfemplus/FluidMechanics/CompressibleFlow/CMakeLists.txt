@@ -1,8 +1,6 @@
 add_library(compressible_flow
             flux.cpp
             limiter.cpp
-            shock_sensor.cpp
-            artificial_viscosity.cpp
 )
 
 add_library(mfemplus::compressible_flow ALIAS compressible_flow)
