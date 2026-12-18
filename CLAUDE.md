@@ -23,6 +23,8 @@ CMake build was only checked with a stub `mfem` target; direct `mpicxx` builds w
 - `mfemplus/FluidMechanics/CompressibleFlow`: `HLLCFlux` and `HLLFlux` numerical fluxes (`flux.*`) and
   `PositivityLimiter` / `BarthJespersenLimiter` (`limiter.*`) for the Euler equations, target `mfemplus::compressible_flow`, plus `reference_files/` (MFEM and CAMR
   sources, read-only); see `mfemplus/FluidMechanics/CompressibleFlow/CLAUDE.md`. None of these classes has been run yet.
+- `mfemplus/General/InputOutput`: `ADIOS2Writer`, ADIOS2 BP output (adios2stream layout) for meshes that change between
+  steps, target `mfemplus::io` (built only when `adios2::adios2` exists); see `mfemplus/General/CLAUDE.md`.
 - `config`, `documentation` (repo root): empty placeholders.
 
 ## Shell commands

@@ -321,8 +321,10 @@ namespace mfemplus
          nvar(fes.GetVDim())
    {
       ParMesh &pmesh = *const_cast<ParMesh *>(fes.GetParMesh());
-      MFEM_VERIFY(!pmesh.Nonconforming(), "BarthJespersenLimiter requires a conforming mesh.");
 
+      // The neighbor lists follow the face loops of NonlinearForm::Mult and ParNonlinearForm::Mult, so they are
+      // valid on nonconforming meshes too: an NC slave face has Elem1 = slave and Elem2 = master element, a master
+      // face has no second element (skipped), and shared (also NC) faces have Elem1 local and Elem2 >= NE.
       const int NE = pmesh.GetNE();
       loc_nbr.assign(NE, {});
       shr_nbr.assign(NE, {});
@@ -349,22 +351,38 @@ namespace mfemplus
          shr_nbr[tr->Elem1No].push_back(tr->Elem2No - NE);
       }
 
+      // An element can share several faces with the same neighbor (NC), keep each neighbor once
+      for (auto *lists : {&loc_nbr, &shr_nbr})
+      {
+         for (auto &l : *lists)
+         {
+            sort(l.begin(), l.end());
+            l.erase(unique(l.begin(), l.end()), l.end());
+         }
+      }
+
       // Piecewise constant space for the element means
       mcoll = make_unique<L2_FECollection>(0, dim);
       mfes = make_unique<ParFiniteElementSpace>(&pmesh, mcoll.get(), nvar);
       means = make_unique<ParGridFunction>(mfes.get());
+      theta.SetSize(NE);
+      theta = 1.0;
    }
 
-   int BarthJespersenLimiter::Apply(ParGridFunction &u)
+   int BarthJespersenLimiter::Apply(ParGridFunction &u, const Array<bool> *troubled)
    {
       MFEM_VERIFY(u.Size() == fes.GetVSize(),
                   "BarthJespersenLimiter::Apply: u is not in the space given to the constructor.");
 
       const int NE = fes.GetNE();
+      MFEM_VERIFY(!troubled || troubled->Size() == NE,
+                  "BarthJespersenLimiter::Apply: the troubled-cell mask must have one entry per element.");
+      theta = 1.0;
+      const bool euler = (nvar == dim + 2);
       int num_limited = 0;
 
       Array<int> vdofs;
-      Vector vals, shape(0), ubar(nvar), umin(nvar), umax(nvar);
+      Vector vals, shape(0), ubar(nvar), umin(nvar), umax(nvar), scale(nvar);
       vector<IntegrationPoint> pts;
 
       // Pass 1: element means. Order 0 L2 with byNODES ordering, so dof of (element e, component v) is e + v NE
@@ -420,6 +438,10 @@ namespace mfemplus
       Array<int> nbr_vdofs;
       for (int e = 0; e < NE; e++)
       {
+         if (troubled && !(*troubled)[e])
+         {
+            continue;
+         }
          const FiniteElement &fe = *fes.GetFE(e);
          const int ndof = fe.GetDof();
          const int geom = fe.GetGeomType();
@@ -453,13 +475,27 @@ namespace mfemplus
             }
          }
 
+         // Component scales for the round-off tolerance
+         for (int v = 0; v < nvar; v++)
+         {
+            scale(v) = abs(ubar(v));
+         }
+         if (euler)
+         {
+            const real_t sm = sqrt(abs(ubar(0) * ubar(dim + 1)));
+            for (int i = 1; i <= dim; i++)
+            {
+               scale(i) = sm;
+            }
+         }
+
          fes.GetElementVDofs(e, vdofs);
          u.GetSubVector(vdofs, vals);
          DenseMatrix U(vals.GetData(), ndof, nvar);
 
          shape.SetSize(ndof);
-         real_t theta = 1.0;
-         for (int i = 0; i < npts && theta > 0.0; i++)
+         real_t th = 1.0;
+         for (int i = 0; i < npts && th > 0.0; i++)
          {
             fe.CalcShape(pts[i], shape);
             for (int v = 0; v < nvar; v++)
@@ -470,26 +506,27 @@ namespace mfemplus
                   val += shape(j) * U(j, v);
                }
                const real_t d = val - ubar(v);
-               const real_t tol = 1e-12 * (abs(umax(v)) + abs(umin(v))) + 1e-300;
+               const real_t tol = max(1e-12 * (abs(umax(v)) + abs(umin(v))), 1e-10 * scale(v)) + 1e-300;
                if (d > tol)
                {
-                  theta = min(theta, (umax(v) - ubar(v)) / d);
+                  th = min(th, (umax(v) - ubar(v)) / d);
                }
                else if (d < -tol)
                {
-                  theta = min(theta, (umin(v) - ubar(v)) / d);
+                  th = min(th, (umin(v) - ubar(v)) / d);
                }
             }
          }
-         theta = max(theta, (real_t)0.0);
+         th = max(th, (real_t)0.0);
 
-         if (theta < 1.0)
+         if (th < 1.0)
          {
+            theta(e) = th;
             for (int v = 0; v < nvar; v++)
             {
                for (int j = 0; j < ndof; j++)
                {
-                  U(j, v) = ubar(v) + theta * (U(j, v) - ubar(v));
+                  U(j, v) = ubar(v) + th * (U(j, v) - ubar(v));
                }
             }
             u.SetSubVector(vdofs, vals);

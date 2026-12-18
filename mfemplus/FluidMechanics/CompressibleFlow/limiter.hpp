@@ -82,12 +82,17 @@ namespace mfemplus
     *
     * The volume and face rules have order 2p + int_order_offset.
     *
-    * @note The mesh is assumed static and conforming. The face-neighbor lists are built once in the
-    * constructor. For a changed mesh a new limiter must be created.
-    * @note Unlike PositivityLimiter, Apply() communicates (neighbor means across MPI ranks).
-    * @note Requires a nodal basis that is a partition of unity, as PositivityLimiter does.
-    * @note The limiter acts on the conserved variables and does not enforce positivity. Apply
-    * PositivityLimiter afterwards.
+    * Optionally only the elements flagged as troubled (e.g. by KXRCFIndicator) are limited. The means of all
+    * elements are still computed, because they bound the troubled neighbors.
+    *
+    * Round-off: a deviation |u - ū| is ignored when it is below max(1e-12 (|u_max| + |u_min|), 1e-10 s_v) with a
+    * component scale s_v. For the Euler state (vdim = dim + 2) s = ρ̄ for the density, Ē for the energy and
+    * sqrt(ρ̄ Ē) for the momenta, so that round-off in the near-zero momentum of a quiescent gas is not limited.
+    * For other vdim s_v = |ū_v|.
+    *
+    * @note The mesh is assumed static. Conforming and nonconforming (NC AMR) meshes are supported: the neighbors
+    * are those coupled by the DG face terms (local interior faces including NC slave faces, and shared faces),
+    * built once in the constructor. After a mesh change a new limiter must be created.
     * @note Not thread-safe. Apply() uses cached work data.
     */
 
@@ -103,11 +108,12 @@ namespace mfemplus
       std::unique_ptr<mfem::FiniteElementCollection> mcoll; // piecewise constant space for the means
       std::unique_ptr<mfem::ParFiniteElementSpace> mfes;    // vdim = nvar
       std::unique_ptr<mfem::ParGridFunction> means;         // element means
+      mfem::Vector theta;                                   // θ of the last Apply(), one per element
 
    public:
       /**
        * @brief Constructor, builds the face-neighbor lists
-       * @param fes DG space of the state, must outlive the limiter, conforming mesh
+       * @param fes DG space of the state, must outlive the limiter, conforming or nonconforming mesh
        * @param int_order_offset quadrature order is 2p + int_order_offset
        */
       BarthJespersenLimiter(const mfem::ParFiniteElementSpace &fes, int int_order_offset = 1);
@@ -115,9 +121,13 @@ namespace mfemplus
       /**
        * @brief Limit the state in place
        * @param u state in the space given to the constructor
+       * @param troubled optional mask of size NE: only elements with troubled[e] are limited (nullptr = all)
        * @return number of local elements that were limited (θ < 1), local to the MPI rank
        */
-      int Apply(mfem::ParGridFunction &u);
+      int Apply(mfem::ParGridFunction &u, const mfem::Array<bool> *troubled = nullptr);
+
+      /// θ of the last Apply(), one per local element (1 where not limited or not troubled)
+      const mfem::Vector &GetTheta() const { return theta; }
    };
 
 } // namespace mfemplus

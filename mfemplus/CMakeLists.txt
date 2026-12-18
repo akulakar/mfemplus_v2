@@ -1,2 +1,3 @@
+add_subdirectory(General)
 add_subdirectory(SolidMechanics)
-add_subdirectory(FluidMechanics) 
+add_subdirectory(FluidMechanics)
